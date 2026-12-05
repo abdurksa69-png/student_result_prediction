@@ -1,4 +1,4 @@
-﻿import tkinter as tk
+import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import pickle
 import os
@@ -253,6 +253,24 @@ if CV2_AVAILABLE:
         _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
         return thresh, angle, Image.fromarray(thresh)
 
+    def remove_table_lines(bin_img):
+        """Erase long horizontal/vertical table borders from a binary
+        (black text on white) image so Tesseract does not read them as junk
+        characters or merge the cells."""
+        try:
+            inv = cv2.bitwise_not(bin_img)
+            h, w = inv.shape[:2]
+            hk = cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, w // 20), 1))
+            vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(25, h // 20)))
+            h_lines = cv2.morphologyEx(inv, cv2.MORPH_OPEN, hk)
+            v_lines = cv2.morphologyEx(inv, cv2.MORPH_OPEN, vk)
+            lines = cv2.add(h_lines, v_lines)
+            lines = cv2.dilate(lines, np.ones((3, 3), np.uint8))
+            cleaned = cv2.bitwise_and(inv, cv2.bitwise_not(lines))
+            return cv2.bitwise_not(cleaned)
+        except Exception:
+            return bin_img
+
 
 # ─────────────────────────────────────────────────────────────
 # ANIMATED PROGRESS BAR
@@ -476,6 +494,7 @@ class StudentApp(tk.Tk):
             ("History", "HIS", self._page_history),
             ("Batch", "CSV", self._page_batch),
             ("Settings", "SET", self._page_settings),
+            ("Model Accuracy Result", "ACC", self._page_model_accuracy),
         ]
         self._nav_btns = {}
         self._active_page = tk.StringVar(value="Predict")
@@ -913,8 +932,26 @@ class StudentApp(tk.Tk):
 
         self._page_header("Image Prediction", "- Upload, capture, or import a marksheet to auto-extract data")
 
-        main_container = tk.Frame(self._content, bg=T["BG_DARK"])
-        main_container.pack(fill="both", expand=True, padx=28, pady=(0, 16))
+        # Scrollable wrapper (same pattern as the Predict page) so the
+        # prediction result fits below the form on any window size.
+        scroll_canvas = tk.Canvas(self._content, bg=T["BG_DARK"], highlightthickness=0)
+        scroll_canvas.pack(fill="both", expand=True, padx=28, pady=(0, 16))
+        vscroll = tk.Scrollbar(scroll_canvas, orient="vertical", command=scroll_canvas.yview)
+        vscroll.pack(side="right", fill="y")
+        scroll_canvas.configure(yscrollcommand=vscroll.set)
+
+        scan_inner = tk.Frame(scroll_canvas, bg=T["BG_DARK"])
+        scan_win_id = scroll_canvas.create_window((0, 0), window=scan_inner, anchor="nw")
+        scan_inner.bind("<Configure>", lambda e: scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all")))
+        scroll_canvas.bind("<Configure>", lambda e: scroll_canvas.itemconfig(scan_win_id, width=e.width))
+
+        def _on_mousewheel(event):
+            delta = -1 * (event.delta // 120) if event.delta else 0
+            scroll_canvas.yview_scroll(delta, "units")
+        scroll_canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        main_container = tk.Frame(scan_inner, bg=T["BG_DARK"])
+        main_container.pack(fill="both", expand=True)
 
         # ── LEFT COLUMN ──────────────────────────────────────
         left_col = tk.Frame(main_container, bg=T["BG_DARK"])
@@ -1031,6 +1068,128 @@ class StudentApp(tk.Tk):
 
         self._scan_result_frame = tk.Frame(data_card, bg=T["BG_CARD"])
         self._scan_result_frame.pack(fill="x", pady=(16, 0))
+
+    # ─────────────────────────────────────────────────────────
+    # IMAGE SCAN: PREDICTION (same kind of output as manual Predict)
+    # ─────────────────────────────────────────────────────────
+    def _do_scan_predict(self):
+        if not (self.clf and self.reg):
+            messagebox.showerror("Error", "Models not loaded.")
+            return
+
+        T = self.T
+
+        # Read + validate the (possibly OCR-filled, possibly hand-edited) fields
+        values = []
+        try:
+            for key in FEATURE_COLUMNS:
+                v = int(self._scan_vars[key].get())
+                values.append(max(0, min(v, FEATURE_MAX[key])))
+        except (tk.TclError, ValueError):
+            messagebox.showerror("Invalid Input",
+                                 "Every mark field must contain a whole number.\n"
+                                 "Please correct the fields and try again.")
+            return
+
+        # Write clamped values back so the form matches what was predicted
+        for key, v in zip(FEATURE_COLUMNS, values):
+            self._scan_vars[key].set(v)
+
+        name = self._scan_name_var.get().strip() or "Unknown"
+
+        try:
+            result, marks, grade, confidence = self._predict(values)
+        except Exception as e:
+            messagebox.showerror("Prediction Error", str(e))
+            return
+
+        col = T["SUCCESS"] if result == "Pass" else T["DANGER"]
+        conf_col = T["SUCCESS"] if confidence > 70 else T["WARNING"]
+
+        # Save to history (same as manual prediction)
+        self.history_data.append(self._history_entry(
+            name, values, result, marks, grade, f"{confidence:.1f}%", "Image scan"))
+
+        # Rebuild the result panel
+        for w in self._scan_result_frame.winfo_children():
+            w.destroy()
+        rf = self._scan_result_frame
+
+        tk.Frame(rf, bg=T["BORDER"], height=1).pack(fill="x", pady=(0, 12))
+
+        # Pass/Fail badge + grade + time + PDF receipt
+        top = tk.Frame(rf, bg=T["BG_CARD"])
+        top.pack(fill="x", pady=(0, 12))
+        tk.Label(top, text=f"  {result}  ", font=("Segoe UI", 18, "bold"),
+                 bg=col, fg="white").pack(side="left", padx=(0, 10))
+        tk.Label(top, text=f"Grade: {grade}", font=FONT_SUB, bg=T["BG_CARD"], fg=col).pack(side="left")
+        tk.Label(top, text=f"  {datetime.now().strftime('%H:%M')}",
+                 font=FONT_SMALL, bg=T["BG_CARD"], fg=T["TEXT_MUT"]).pack(side="right")
+        if REPORTLAB_AVAILABLE:
+            tk.Button(top, text="Save PDF Receipt", bg=T["INPUT_BG"], fg=T["TEXT_PRI"],
+                      relief="flat", font=FONT_SMALL, cursor="hand2",
+                      command=lambda: self._export_prediction_pdf(
+                          name, values, result, marks, grade, confidence
+                      )).pack(side="right", padx=(0, 10))
+
+        # Student + entered total
+        total_entered = sum(values)
+        tk.Label(rf, text=f"{name}  -  Entered total: {total_entered} / 100",
+                 font=FONT_SMALL, bg=T["BG_CARD"], fg=T["TEXT_SEC"]).pack(anchor="w", pady=(0, 8))
+
+        # Metric cards
+        metrics = [
+            ("Predicted Marks", f"{marks:.1f} / 100", T["ACCENT"]),
+            ("Confidence", f"{confidence:.1f}%", conf_col),
+            ("Grade", grade, col),
+        ]
+        mrow = tk.Frame(rf, bg=T["BG_CARD"])
+        mrow.pack(fill="x", pady=(0, 12))
+        for mlbl, mval, mcol in metrics:
+            mc = tk.Frame(mrow, bg=T["INPUT_BG"], padx=14, pady=8)
+            mc.pack(side="left", expand=True, fill="x", padx=(0, 8))
+            tk.Label(mc, text=mlbl, font=FONT_SMALL, bg=T["INPUT_BG"], fg=T["TEXT_SEC"]).pack(anchor="w")
+            tk.Label(mc, text=mval, font=("Segoe UI", 15, "bold"),
+                     bg=T["INPUT_BG"], fg=mcol).pack(anchor="w")
+
+        # Progress bars
+        for blbl, bval, bcol in [("Marks", marks, T["ACCENT"]), ("Confidence", confidence, conf_col)]:
+            brow = tk.Frame(rf, bg=T["BG_CARD"])
+            brow.pack(fill="x", pady=2)
+            tk.Label(brow, text=blbl, font=FONT_SMALL, bg=T["BG_CARD"],
+                     fg=T["TEXT_SEC"], width=10, anchor="w").pack(side="left")
+            AnimatedBar(brow, value=bval, max_val=100, color=bcol, height=8,
+                        bg=T["BG_CARD"]).pack(side="left", fill="x", expand=True, padx=(8, 8))
+            tk.Label(brow, text=f"{bval:.1f}%", font=FONT_SMALL, bg=T["BG_CARD"],
+                     fg=T["TEXT_SEC"], width=6, anchor="e").pack(side="right")
+
+        # What-if chart: predicted marks vs Semester Final
+        tk.Label(rf, text="What-if: Predicted Marks vs Semester Final (other marks held constant)",
+                 font=FONT_SMALL, bg=T["BG_CARD"], fg=T["TEXT_SEC"]).pack(anchor="w", pady=(14, 4))
+        idx = FEATURE_COLUMNS.index("semester_final")
+        final_range = list(range(0, FEATURE_MAX["semester_final"] + 1, 5))
+        marks_range = []
+        for fv in final_range:
+            vals = list(values)
+            vals[idx] = fv
+            marks_range.append(self._predict_marks_for(vals))
+        fig = Figure(figsize=(5, 1.8), facecolor=T["BG_CARD"])
+        ax = fig.add_subplot(111)
+        ax.set_facecolor(T["BG_CARD"])
+        ax.plot(final_range, marks_range, color=T["ACCENT"], marker="o", markersize=3)
+        ax.axvline(values[idx], color=T["WARNING"], linestyle="--", linewidth=1)
+        ax.axhline(self.pass_threshold.get(), color=T["DANGER"], linestyle=":", linewidth=1)
+        ax.tick_params(colors=T["TEXT_SEC"], labelsize=7)
+        for spine in ax.spines.values():
+            spine.set_color(T["BORDER"])
+        ax.grid(alpha=0.2)
+        fig.tight_layout()
+        chart_canvas = FigureCanvasTkAgg(fig, master=rf)
+        chart_canvas.draw()
+        chart_canvas.get_tk_widget().pack(fill="x")
+
+        tk.Label(rf, text="Saved to History.", font=FONT_SMALL,
+                 bg=T["BG_CARD"], fg=T["TEXT_MUT"]).pack(anchor="w", pady=(6, 0))
 
     def _set_scan_preview(self, pil_image):
         self._scan_pil_image = pil_image
@@ -1231,40 +1390,51 @@ class StudentApp(tk.Tk):
             self._scan_status.config(
                 text="Data extracted. Green-outlined fields were found by OCR; orange fields need manual review.",
                 fg=T["SUCCESS"])
+
     def _extract_data_from_image(self, pil_image, enhance=True):
         """OCR a marksheet image and pull out the five component marks + name.
 
-        Page-segmentation mode matters a lot for marksheets with a bordered
-        table.  ``--psm 6`` ("single uniform block") often drops the table rows
-        entirely, while ``--psm 4`` ("single column of variable sizes") keeps
-        them.  We therefore try several modes and keep the best parse.
+        Works with table-style marksheets (label in one cell, mark in the
+        next cell) as well as 'Label: value' and 'Label (/10) value' layouts.
 
-        Value patterns only look on the same line as the label, ignore the
-        ``(/10)`` maximum marker, and reject word fragments (e.g. "Mid") that
-        were previously mistaken for marks.
+        Strategy:
+          1. Binarise the image, then also build a copy with the table
+             borders erased (borders confuse Tesseract).
+          2. For several page-segmentation modes, OCR both images, both as
+             plain text and as word boxes. Word boxes are regrouped into rows
+             by vertical position, so a label cell and its mark cell end up
+             on one line even if Tesseract split them.
+          3. On every line, find a known label and take the number that
+             follows it (ignoring stray border characters like | or I).
+          4. Keep the attempt that found the most fields.
         """
         try:
             thresh, _angle, _preview = preprocess_for_ocr(
                 pil_image, denoise=enhance, boost_contrast=enhance, auto_deskew=enhance)
 
+            # Candidate images: table lines removed + original, both with a white margin
+            no_lines = remove_table_lines(thresh)
+            candidates = []
+            for tag, im in (("no-lines", no_lines), ("original", thresh)):
+                padded = cv2.copyMakeBorder(im, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
+                candidates.append((tag, padded))
+
             # Common OCR confusions: letters that look like digits
             OCR_DIGIT_FIX = str.maketrans({
-                'a': '4', 'A': '4',     # 4 <-> A
-                'o': '0', 'O': '0', 'D': '0',   # 0 <-> O/D
-                'l': '1', 'I': '1', 'i': '1', '|': '1',  # 1 <-> l/I/|
-                'S': '5', 's': '5',     # 5 <-> S
-                'B': '8',               # 8 <-> B
-                'g': '9', 'G': '6',     # 9 <-> g, 6 <-> G
-                'Z': '2', 'z': '2',     # 2 <-> Z
-                'T': '7',               # 7 <-> T (less common)
+                'a': '4', 'A': '4',
+                'o': '0', 'O': '0', 'D': '0',
+                'l': '1', 'I': '1', 'i': '1', '|': '1',
+                'S': '5', 's': '5',
+                'B': '8',
+                'g': '9', 'G': '6',
+                'Z': '2', 'z': '2',
+                'T': '7',
             })
+            # Single letters that are very likely just border noise, never a mark
+            NOISE_LETTERS = set("IlLi|")
 
             def _to_int(raw):
-                """Convert an OCR'd token to an int; None if it is not a mark.
-
-                Handles misreads such as 'a2' -> 42 or 'l0' -> 10, but rejects
-                multi-letter words like 'Mid' (which used to become 1).
-                """
+                """Convert an OCR'd token to an int; None if it is not a mark."""
                 raw = raw.strip()
                 if not raw:
                     return None
@@ -1278,39 +1448,65 @@ class StudentApp(tk.Tk):
                 digits = ''.join(c for c in fixed if c.isdigit())
                 return int(digits) if digits else None
 
-            def find_value(labels, max_value, text):
-                """Find a numeric value on the same line as one of the labels.
+            label_map = {
+                "assignment": ["assignment marks", "assignment", "assign"],
+                "attendance": ["attendance", "attend", "present"],
+                "mid_term": ["mid term", "midterm", "mid-term", "mid"],
+                "class_test": ["class test", "classtest", "class-test", "ct"],
+                "semester_final": ["semester final", "sem final", "final exam", "semester", "final"],
+            }
 
-                Handles:
-                  'Class Test (/10) 7'   -> 7
-                  'Attendance (/10} 9'   -> 9   (Tesseract read ) as })
-                  'Class Test {/10) 7'   -> 7   (Tesseract read ( as {)
-                  'Assignment: 8'        -> 8
-                  'Assignment (/10) ` 9' -> 9   (pipe misread as curly quote)
-                """
-                label_pattern = "|".join(
-                    r"[ \t\-]*".join(re.escape(part) for part in label.split())
-                    for label in labels)
-                HSP = r"[ \t]"
-                # Horizontal separators only: never cross a line break, so a
-                # missing value cannot steal the first token of the next label.
-                SEP = r"[ \t:=|\\\-'\u2018\u2019\u2013\u2014]"
-                OPEN_PAREN = r"[\(\{]"
-                CLOSE_PAREN = r"[\)\}]"
-                patterns = [
-                    # 1) label (/NN) <value>
-                    r"\b(?:" + label_pattern + r")" + HSP + r"*" + OPEN_PAREN +
-                    HSP + r"*/?" + HSP + r"*\d{1,3}" + HSP + r"*" + CLOSE_PAREN +
-                    SEP + r"*([A-Za-z0-9]{1,3})(?![ \t]*[\)\}])",
-                    # 2) label <separator> <value>
-                    r"\b(?:" + label_pattern + r")" + SEP + r"+([A-Za-z0-9]{1,3})(?![ \t]*[\)\}])",
+            label_regex = {}
+            for key, labels in label_map.items():
+                label_regex[key] = [
+                    (len(lb), re.compile(
+                        r"\b" + r"[ \t\-]*".join(re.escape(p) for p in lb.split()) + r"\b",
+                        re.IGNORECASE))
+                    for lb in labels
                 ]
-                for pat in patterns:
-                    for match in re.finditer(pat, text, re.IGNORECASE):
-                        val = _to_int(match.group(1))
-                        if val is not None and 0 <= val <= max_value:
-                            return val, True
-                return 0, False
+
+            PAREN_MAX = re.compile(r"[\(\{\[]\s*/?\s*\d{1,3}\s*[\)\}\]]")
+
+            def pick_value(rest, max_value):
+                """Pick the mark from the text that follows a label on a line."""
+                rest = PAREN_MAX.sub(" ", rest)          # drop '(/10)' style markers
+                tokens = re.findall(r"[A-Za-z0-9]+", rest)
+                # 1) real numbers: take the last one that fits the allowed range
+                nums = [int(t) for t in tokens if t.isdigit() and int(t) <= max_value]
+                if nums:
+                    return nums[-1]
+                # 2) mixed tokens such as 'a2' / 'l0' (digit + misread letter)
+                for t in reversed(tokens):
+                    if any(c.isdigit() for c in t):
+                        v = _to_int(t)
+                        if v is not None and 0 <= v <= max_value:
+                            return v
+                # 3) single misread letter such as 'B' -> 8 (ignore I/l border noise)
+                for t in reversed(tokens):
+                    if len(t) == 1 and t not in NOISE_LETTERS:
+                        v = _to_int(t)
+                        if v is not None and 0 <= v <= max_value:
+                            return v
+                return None
+
+            def parse_lines(lines):
+                found = {}
+                for line in lines:
+                    best = None  # (label_len, key, end_pos)
+                    for key in FEATURE_COLUMNS:
+                        for lb_len, rx in label_regex[key]:
+                            m = rx.search(line)
+                            if m and (best is None or lb_len > best[0]):
+                                best = (lb_len, key, m.end())
+                    if best is None:
+                        continue
+                    _, key, end = best
+                    if key in found:
+                        continue
+                    val = pick_value(line[end:], FEATURE_MAX[key])
+                    if val is not None:
+                        found[key] = val
+                return found
 
             def find_name(text):
                 """Extract student name. Non-greedy capture stops at the next
@@ -1327,52 +1523,89 @@ class StudentApp(tk.Tk):
                         return captured.title()
                 return ""
 
-            label_map = {
-                "assignment": ["assignment marks", "assignment", "assign"],
-                "attendance": ["attendance", "attend", "present"],
-                "mid_term": ["mid term", "midterm", "mid-term", "mid"],
-                "class_test": ["class test", "classtest", "class-test", "ct"],
-                "semester_final": ["semester final", "sem final", "final exam", "semester", "final"],
-            }
+            def lines_from_data(ocr_data):
+                """Regroup OCR word boxes into visual rows (by vertical centre)."""
+                words = []
+                n = len(ocr_data.get("text", []))
+                for i in range(n):
+                    t = str(ocr_data["text"][i]).strip()
+                    if not t:
+                        continue
+                    try:
+                        if float(ocr_data["conf"][i]) < 0:
+                            continue
+                    except (ValueError, TypeError):
+                        continue
+                    top = ocr_data["top"][i]
+                    hgt = ocr_data["height"][i]
+                    words.append((top + hgt / 2.0, ocr_data["left"][i], hgt, t))
+                if not words:
+                    return []
+                words.sort(key=lambda w: w[0])
+                med_h = sorted(w[2] for w in words)[len(words) // 2] or 10
+                tol = max(6.0, 0.6 * med_h)
+                rows, cur, cur_y = [], [words[0]], words[0][0]
+                for w in words[1:]:
+                    if abs(w[0] - cur_y) <= tol:
+                        cur.append(w)
+                        cur_y = sum(x[0] for x in cur) / len(cur)
+                    else:
+                        rows.append(cur)
+                        cur, cur_y = [w], w[0]
+                rows.append(cur)
+                return [" ".join(x[3] for x in sorted(r, key=lambda z: z[1])) for r in rows]
 
-            def parse_text(text):
-                data = {"name": find_name(text), "_found": {}}
-                for key in FEATURE_COLUMNS:
-                    val, ok = find_value(label_map[key], FEATURE_MAX[key], text)
-                    data[key] = val
-                    data["_found"][key] = ok
-                return data
-
-            # Try several segmentation modes and keep the best parse.
             attempts = []
             best = None
-            for psm in (4, 6, 11):
-                cfg = f"--oem 3 --psm {psm}"
-                try:
-                    txt = pytesseract.image_to_string(thresh, config=cfg)
-                except Exception:
-                    continue
-                parsed = parse_text(txt)
-                found = sum(parsed["_found"].values())
-                attempts.append((psm, txt, found))
-                # Prefer more fields; on a tie keep the earlier mode (psm 4).
-                if best is None or found > best[0]:
-                    best = (found, psm, txt, parsed)
+            for tag, img in candidates:
+                for psm in (4, 6, 11):
+                    cfg = f"--oem 3 --psm {psm}"
+                    try:
+                        txt = pytesseract.image_to_string(img, config=cfg)
+                        ocr_data = pytesseract.image_to_data(
+                            img, config=cfg, output_type=pytesseract.Output.DICT)
+                    except Exception:
+                        continue
+
+                    row_lines = lines_from_data(ocr_data)
+                    text_lines = txt.splitlines()
+
+                    # Merge results from both sources; text-line result wins ties
+                    found_vals = dict(parse_lines(row_lines))
+                    for k, v in parse_lines(text_lines).items():
+                        found_vals[k] = v
+
+                    parsed = {"name": find_name(txt) or find_name("\n".join(row_lines)),
+                              "_found": {}}
+                    for key in FEATURE_COLUMNS:
+                        parsed[key] = found_vals.get(key, 0)
+                        parsed["_found"][key] = key in found_vals
+
+                    confs = [float(c) for c in ocr_data.get("conf", [])
+                             if str(c).strip() not in ("", "-1")]
+                    avg_conf = (sum(confs) / len(confs)) if confs else 0.0
+
+                    found = sum(parsed["_found"].values())
+                    attempts.append((tag, psm, txt, row_lines, found))
+                    score = (found, 1 if parsed["name"] else 0, avg_conf)
+                    if best is None or score > best[0]:
+                        best = (score, tag, psm, txt, parsed, avg_conf)
+
+                # If the first (line-removed) image already found everything, stop early
+                if best is not None and best[0][0] == len(FEATURE_COLUMNS):
+                    break
 
             if best is None:
                 return None, 0.0, "Tesseract could not read the image."
 
-            _found_count, best_psm, best_text, data = best
+            _score, best_tag, best_psm, best_text, data, avg_conf = best
+
             # Save every attempt so "View OCR Text" shows what each mode read.
             self._last_ocr_text = "\n\n".join(
-                f"===== PSM {psm} ({found}/5 fields found) =====\n{txt}"
-                for psm, txt, found in attempts)
-            print(f"OCR used psm {best_psm}; raw output:\n{best_text}")
-
-            ocr_data = pytesseract.image_to_data(
-                thresh, config=f"--oem 3 --psm {best_psm}", output_type=pytesseract.Output.DICT)
-            confs = [float(c) for c in ocr_data.get("conf", []) if str(c).strip() not in ("", "-1")]
-            avg_conf = (sum(confs) / len(confs)) if confs else 0.0
+                f"===== {tag} / PSM {psm} ({found}/5 fields found) =====\n{txt}\n"
+                f"--- rows rebuilt from word positions ---\n" + "\n".join(rows)
+                for tag, psm, txt, rows, found in attempts)
+            print(f"OCR used {best_tag} / psm {best_psm}; raw output:\n{best_text}")
 
             found_ratio = sum(data["_found"].values()) / len(data["_found"])
             confidence = max(0.0, min(100.0, 0.6 * (found_ratio * 100) + 0.4 * avg_conf))
@@ -1380,6 +1613,7 @@ class StudentApp(tk.Tk):
 
         except Exception as e:
             return None, 0.0, str(e)
+
     # ─────────────────────────────────────────────────────────
     # PAGE: ANALYTICS
     # ─────────────────────────────────────────────────────────
@@ -1839,6 +2073,111 @@ class StudentApp(tk.Tk):
         tk.Button(model_card, text="  Retrain Models", bg=T["WARNING"], fg="white",
                   relief="flat", font=FONT_SUB, cursor="hand2",
                   command=self._retrain).pack(fill="x", pady=(10, 0))
+
+    # ─────────────────────────────────────────────────────────
+    # PAGE: MODEL ACCURACY RESULT
+    # ─────────────────────────────────────────────────────────
+    def _page_model_accuracy(self):
+        self._clear_content()
+        T = self.T
+
+        self._page_header("Model Accuracy Result", "- Trained model performance summary")
+
+        scroll_canvas = tk.Canvas(self._content, bg=T["BG_DARK"], highlightthickness=0)
+        scroll_canvas.pack(fill="both", expand=True, padx=28, pady=(0, 16))
+        vscroll = tk.Scrollbar(scroll_canvas, orient="vertical", command=scroll_canvas.yview)
+        vscroll.pack(side="right", fill="y")
+        scroll_canvas.configure(yscrollcommand=vscroll.set)
+
+        inner = tk.Frame(scroll_canvas, bg=T["BG_DARK"])
+        win_id = scroll_canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all")))
+        scroll_canvas.bind("<Configure>", lambda e: scroll_canvas.itemconfig(win_id, width=e.width))
+
+        def _on_mousewheel(event):
+            delta = -1 * (event.delta // 120) if event.delta else 0
+            scroll_canvas.yview_scroll(delta, "units")
+        scroll_canvas.bind_all("<MouseWheel>", _on_mousewheel)
+
+        # ── PASS / FAIL MODEL ─────────────────────────────────
+        pf_card = self._card(parent=inner, padx=24, pady=18)
+        pf_card.pack(fill="x", pady=(0, 12))
+
+        tk.Label(pf_card, text="PASS / FAIL MODEL", font=FONT_SUB,
+                 bg=T["BG_CARD"], fg=T["ACCENT"]).pack(anchor="w")
+
+        acc_box = tk.Frame(pf_card, bg=T["INPUT_BG"], padx=18, pady=12)
+        acc_box.pack(fill="x", pady=(10, 14))
+        tk.Label(acc_box, text="Accuracy", font=FONT_SMALL, bg=T["INPUT_BG"],
+                 fg=T["TEXT_SEC"]).pack(anchor="w")
+        tk.Label(acc_box, text="97.00%", font=("Segoe UI", 24, "bold"),
+                 bg=T["INPUT_BG"], fg=T["SUCCESS"]).pack(anchor="w")
+        AnimatedBar(acc_box, value=97, max_val=100, color=T["SUCCESS"], height=8,
+                    bg=T["INPUT_BG"]).pack(fill="x", pady=(8, 0))
+
+        tk.Label(pf_card, text="Classification Report", font=FONT_SMALL,
+                 bg=T["BG_CARD"], fg=T["TEXT_SEC"]).pack(anchor="w", pady=(0, 6))
+
+        headers = ["", "precision", "recall", "f1-score", "support"]
+        report_rows = [
+            ("Fail",         "0.93", "0.96", "0.95", "28",  T["DANGER"]),
+            ("Pass",         "0.99", "0.97", "0.98", "72",  T["SUCCESS"]),
+            ("accuracy",     "",     "",     "0.97", "100", T["TEXT_PRI"]),
+            ("macro avg",    "0.96", "0.97", "0.96", "100", T["TEXT_SEC"]),
+            ("weighted avg", "0.97", "0.97", "0.97", "100", T["TEXT_SEC"]),
+        ]
+        tbl = tk.Frame(pf_card, bg=T["BG_CARD"])
+        tbl.pack(fill="x")
+        for c, h in enumerate(headers):
+            tk.Label(tbl, text=h, font=("Segoe UI", 9, "bold"), bg=T["BG_CARD"],
+                     fg=T["TEXT_SEC"], width=12,
+                     anchor="w" if c == 0 else "e").grid(row=0, column=c, padx=4, pady=(0, 4))
+        tk.Frame(tbl, bg=T["BORDER"], height=1).grid(row=1, column=0, columnspan=len(headers),
+                                                     sticky="ew", pady=(0, 4))
+        for r, (lbl, p, rc, f1, sup, col) in enumerate(report_rows, start=2):
+            vals = [lbl, p, rc, f1, sup]
+            weight = "bold" if lbl == "accuracy" else "normal"
+            for c, v in enumerate(vals):
+                font = ("Consolas", 9, weight) if weight == "bold" else FONT_MONO
+                tk.Label(tbl, text=v, font=font, bg=T["BG_CARD"],
+                         fg=col if c == 0 else T["TEXT_PRI"], width=12,
+                         anchor="w" if c == 0 else "e").grid(row=r, column=c, padx=4, pady=1)
+            tk.Frame(tbl, bg=T["BORDER"], height=1).grid(row=r + 1, column=0,
+                                                         columnspan=len(headers), sticky="ew")
+
+        cm_row = tk.Frame(pf_card, bg=T["BG_CARD"])
+        cm_row.pack(fill="x", pady=(12, 0))
+        tk.Label(cm_row, text="✅ Saved:", font=FONT_SMALL, bg=T["BG_CARD"],
+                 fg=T["SUCCESS"]).pack(side="left")
+        tk.Label(cm_row,
+                 text="C:\\Users\\abdur\\PycharmProjects\\PythonProject1\\.venv\\confusion_matrix.png",
+                 font=FONT_MONO, bg=T["BG_CARD"], fg=T["TEXT_SEC"]).pack(side="left", padx=(6, 0))
+
+        # ── FINAL MARKS MODEL ─────────────────────────────────
+        fm_card = self._card(parent=inner, padx=24, pady=18)
+        fm_card.pack(fill="x", pady=(0, 12))
+
+        tk.Label(fm_card, text="FINAL MARKS MODEL", font=FONT_SUB,
+                 bg=T["BG_CARD"], fg=T["PURPLE"]).pack(anchor="w")
+
+        mrow = tk.Frame(fm_card, bg=T["BG_CARD"])
+        mrow.pack(fill="x", pady=(12, 0))
+
+        mae_box = tk.Frame(mrow, bg=T["INPUT_BG"], padx=18, pady=12)
+        mae_box.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        tk.Label(mae_box, text="Mean Absolute Error", font=FONT_SMALL, bg=T["INPUT_BG"],
+                 fg=T["TEXT_SEC"]).pack(anchor="w")
+        tk.Label(mae_box, text="2.37", font=("Segoe UI", 24, "bold"), bg=T["INPUT_BG"],
+                 fg=T["WARNING"]).pack(anchor="w")
+
+        r2_box = tk.Frame(mrow, bg=T["INPUT_BG"], padx=18, pady=12)
+        r2_box.pack(side="left", fill="x", expand=True)
+        tk.Label(r2_box, text="R² Score", font=FONT_SMALL, bg=T["INPUT_BG"],
+                 fg=T["TEXT_SEC"]).pack(anchor="w")
+        tk.Label(r2_box, text="0.9668", font=("Segoe UI", 24, "bold"), bg=T["INPUT_BG"],
+                 fg=T["SUCCESS"]).pack(anchor="w")
+        AnimatedBar(r2_box, value=96.68, max_val=100, color=T["SUCCESS"], height=8,
+                    bg=T["INPUT_BG"]).pack(fill="x", pady=(8, 0))
 
 
 if __name__ == "__main__":
